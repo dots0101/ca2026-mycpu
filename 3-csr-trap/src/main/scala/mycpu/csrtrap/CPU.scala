@@ -152,7 +152,10 @@ class CPU(
   // started for it in the execute stage, and a division in progress for it is abandoned. The
   // divider's handshake and its `kill` are defined in `Divider` (T2), whose paragraph on
   // combinational paths says what `kill` may depend on (handout §T3.3).
-  ?
+  // CPU｜協調指令完成、陷阱與中斷，避免錯誤提交。
+  take_interrupt   := active && csr.io.irq.valid && !wfi_waiting // 避免在 WFI 等待期間重複接受中斷
+  execute.io.valid := fetched && !take_interrupt                 // 中斷發生時阻止新指令進入執行單元
+  execute.io.kill  := take_interrupt                             // 撤銷正在執行的操作
 
   // ---- CSR instructions: presented in the cycle in which they execute (they never wait)
   val cmd = csr.io.csr.cmd
@@ -192,7 +195,11 @@ class CPU(
   // of this class: whether the WFI at the pc has already waited, and the `mip` its record shows.
   // `csr.io.irq.wake` says that an enabled interrupt is pending (`InterruptRequest`; Privileged
   // spec §3.3.3, "Wait for Interrupt"; handout §T3.3).
-  ?
+  // CPU｜協調指令完成、陷阱與中斷，避免錯誤提交。
+  val waitingNow = fetched && sys.wfi && !csr.io.irq.wake && !take_interrupt // 判斷 WFI 是否仍缺少喚醒事件
+  when(waitingNow && !wfi_waiting) { wfi_mip := csr.io.mip } // 剛進入等待時保存中斷狀態
+  wfi_waiting := waitingNow                                                                     // 記住本拍是否等待，供下一拍判斷
+  completes   := fetched && execute.io.done && memory.io.done && !waitingNow && !take_interrupt // 執行與記憶體都完成且沒有等待或中斷才結束
 
   // [CA26: Exercise 3.7] Traps and commit: what an instruction that traps leaves undone
   // Contract: `trap` and `commit` as their comments above say, and `memory.io.enable`, the data
@@ -201,7 +208,10 @@ class CPU(
   // lists the effects that must not happen. Every effect below is gated by `commit` or `trap`
   // alone, and `MemoryAccess` explains why a request on the data port is an effect in itself
   // (`CsrFile` for the contract of its ports; handout §T3.2).
-  ?
+  // CPU｜協調指令完成、陷阱與中斷，避免錯誤提交。
+  memory.io.enable := fetched && !take_interrupt && !fetch.io.fetch_fault && !illegal // 取指成功且無中斷或非法指令才可存取記憶體
+  trap             := take_interrupt || (completes && exception.valid)                // 中斷或已完成指令的例外都會觸發陷阱
+  commit           := completes && !trap                                              // 只有正常完成的指令能提交
 
   csr.io.trap.interrupt := take_interrupt
   csr.io.trap.exception := trap && !take_interrupt
@@ -304,7 +314,18 @@ object CPU {
     // exception priority"); T3-02 fixes the order of the two memory causes. `c` has what the
     // stages found, with the target of a jump or branch and the address of an access
     // (`ExceptionCauses`; handout §T3.2).
-    ?
+    // CPU｜協調指令完成、陷阱與中斷，避免錯誤提交。
+    val choices = Seq( // 按優先順序列出同步例外
+      c.fetch_fault       -> RaisedException(1.U, c.pc), // 取指錯誤附上出錯的 PC
+      c.illegal           -> RaisedException(2.U, c.inst), // 非法指令附上原始機器碼
+      c.target_misaligned -> RaisedException(0.U, c.target), // 跳躍錯位附上目標位址
+      c.ecall             -> RaisedException(11.U, 0.U), // 機器模式系統呼叫使用原因碼 11
+      c.ebreak            -> RaisedException(3.U, c.pc), // 斷點記錄目前指令位址
+      c.misaligned        -> RaisedException(Mux(c.store, 6.U, 4.U), c.addr), // 區分儲存與載入錯位
+      c.fault             -> RaisedException(Mux(c.store, 7.U, 5.U), c.addr)
+    ) // 區分儲存與載入存取失敗
+    exception.valid := choices.map(_._1).reduce(_ || _)            // 任一條件成立就標記例外有效
+    exception.bits  := MuxCase(RaisedException(0.U, 0.U), choices) // 選出第一個成立的例外與附加資訊
     exception
   }
 }

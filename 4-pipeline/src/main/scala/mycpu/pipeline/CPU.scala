@@ -213,7 +213,8 @@ class CPU(
   // variants table of the handout says where each variant needs a branch's operands, and what
   // `HazardUnit` waits for; `no_result` is a source that never matches. MEM/WB always reaches ID,
   // through `forwarded` (handout §T4.3).
-  val id_from_mem = ?
+  // CPU｜協調管線相依、停頓與清空，確保指令依序提交。
+  val id_from_mem = if (early) mem_fwd else no_result // 只有提前判斷分支的版本需要讓 ID 讀到 MEM 的結果。
   val id_rs1      = forwarded(d.rs1, regs.io.rs1Data, id_from_mem)
   val id_rs2      = forwarded(d.rs2, regs.io.rs2Data, id_from_mem)
 
@@ -268,7 +269,9 @@ class CPU(
   // that a trap removes from EX (its own interrupt, or an older instruction's exception) leaves
   // no division behind; it is fetched again and divides from the beginning. Mind which signals
   // `kill` may depend on (handout §T4.4).
-  ?
+  // CPU｜協調管線相依、停頓與清空，確保指令依序提交。
+  execute.io.valid    := ex.valid && !div_held && !trap && !mret_commit // 除法已被保留或即將重新導向時不重送
+  execute.io.kill     := trap || mret_commit                            // 陷阱與返回都要取消較新的執行操作
   execute.io.pc       := e.pc
   execute.io.decoded  := e.d
   execute.io.m        := e.m
@@ -383,7 +386,10 @@ class CPU(
   // that waits), and with which `mip`. A WFI that is reached with an interrupt due is preceded by
   // it; one that waits retires when it wakes, and the interrupt is taken after it (the WFI rules
   // of 3-csr-trap/README.md, "Interrupts and WFI"; Privileged spec §3.3.3; handout §T4.4).
-  ?
+  // CPU｜協調管線相依、停頓與清空，確保指令依序提交。
+  take_interrupt := active && csr.io.irq.valid && !mem_waiting // 等待中的記憶體操作不接受新中斷
+  when(mem.valid && !mem_waiting) { mem_mip := csr.io.mip } // 進入等待前保留中斷狀態快照
+  mem_waiting := mem.valid && !completes && !take_interrupt // 尚未完成且未被中斷時繼續等待
 
   // [CA26: Exercise 4.5] The commit stage: trap or commit
   // Contract: drive `completes`, `trap`, `commit` and `mem_free` (see their comments where they
@@ -393,7 +399,11 @@ class CPU(
   // MEM, never earlier; an instruction that traps neither commits nor goes on to WB. MEM can take
   // the next instruction when it is empty or its instruction leaves in this cycle, also by a trap
   // (handout §T4.4).
-  ?
+  // CPU｜協調管線相依、停頓與清空，確保指令依序提交。
+  completes   := mem.valid && memory.io.done && (!mm.sys.wfi || wake) && !take_interrupt // 檢查記憶體完成及 WFI 喚醒條件
+  trap        := take_interrupt || (completes && exception.valid)                        // 合併中斷與同步例外
+  commit      := completes && !trap                                                      // 陷阱發生時禁止正常提交
+  mem_free    := !mem.valid || completes || trap                                         // 空槽、已完成或陷阱都可釋放該級
   mret_commit := commit && mm.sys.mret
 
   csr.io.trap.interrupt := take_interrupt
@@ -463,8 +473,11 @@ class CPU(
   // instruction leaves ID while one that serializes has not committed. The stage registers'
   // `serializing` fields say what EX and MEM hold; an instruction in WB has committed
   // (Privileged spec §2.1 for the order of CSR accesses; handout §T4.5).
-  ?
-  id_issue := head.valid && ex_free && !hazard.io.stall && !serial_wait && !behind_serial && !flush_id_ex
+  // CPU｜協調管線相依、停頓與清空，確保指令依序提交。
+  serializing   := sys.csr || sys.mret || sys.wfi || fencei                     // 標出需要依序執行的系統與屏障指令
+  serial_wait   := serializing && (ex.valid || mem.valid)                       // 等待較舊的指令離開後段
+  behind_serial := (ex.valid && e.serializing) || (mem.valid && mm.serializing) // 阻擋年輕指令超越尚未完成的序列化指令
+  id_issue      := head.valid && ex_free && !hazard.io.stall && !serial_wait && !behind_serial && !flush_id_ex
   // a cycle that ID would lose to serialization anyway is not one lost to a data hazard
   id_bubble := Mux(
     !head.valid,
@@ -499,7 +512,9 @@ class CPU(
   // which the serialization of exercise 4.4 provides, and what the fetch unit holds or has
   // requested may be stale: the instructions after the fence.i are fetched again (Unprivileged
   // spec, "Zifencei"; T4-07; handout §T4.7).
-  ?
+  // CPU｜協調管線相依、停頓與清空，確保指令依序提交。
+  id_fencei := id_issue && fencei                                 // 只有已發射的指令才能觸發取指屏障
+  id_target := Mux(id_fencei, head.bits.pc + 4.U, id_branch.bits) // 屏障從下一條重新取指，分支則使用分支目標
   val halt        = trap || mret_commit // every younger instruction is canceled
   val id_redirect = Wire(Bool())        // ID redirects the fetch unit: a branch resolved there, or a fence.i
   // [CA26: Exercise 4.3] Flushes and redirects, FENCE.I included
@@ -509,7 +524,21 @@ class CPU(
   // MEM, a taken branch or jump in EX, one resolved in ID and a fence.i each cancel exactly the
   // instructions younger than themselves, wherever those are, and the fetch goes on from the new
   // address (`id_target` for ID's). An older stage's redirect wins (handout §T4.4).
-  ?
+  // CPU｜協調管線相依、停頓與清空，確保指令依序提交。
+  flush.io.halt           := halt                              // 將停機通知清空控制器
+  flush.io.redirect       := ex_redirect                       // 傳入執行級的重新導向請求
+  flush_ex_mem            := flush.io.flushExMem               // 控制執行到記憶體間的暫存器
+  flush_id_ex             := flush.io.flushIdEx                // 控制解碼到執行間的暫存器
+  id_redirect             := id_taken || id_fencei             // 解碼級的已採用分支或取指屏障都要重取
+  fetch.io.redirect.valid := flush.io.flushIfId || id_redirect // 合併前級清空與解碼級重取
+  fetch.io.redirect.bits  := MuxCase(
+    id_target,
+    Seq(
+      trap        -> csr.io.trap.handler_pc, // 陷阱最高優先，預設採用解碼級目標
+      mret_commit -> csr.io.mret.pc,
+      ex_redirect -> ex_target
+    )
+  ) // 返回陷阱優先於執行級跳轉
 
   // ======== the counters' view of the cycle (T3-04)
   val status = classifier.io.status

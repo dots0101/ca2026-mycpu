@@ -93,7 +93,12 @@ class Clint(tickDivisor: Int = 1) extends Module {
   // timer interrupt is pending, from the two 64-bit registers alone, so it needs no acknowledge
   // (handout §T3.5; bootcamp 2.4 for `Cat` and bit ranges; Privileged spec §3.2.1, "Machine
   // Timer Registers", for when the interrupt is pending).
-  ?
+  // Clint｜維護本地計時器及比較門檻，時間到達門檻後通知核心。
+  def mergeTime(old: UInt, lo: Int, hi: Int): UInt = // 定義合併兩個 32 位元寫入埠的函式
+    Cat(Mux(write && at(hi), wdata, old(63, 32)), Mux(write && at(lo), wdata, old(31, 0))) // 各半部獨立決定採用舊值或寫入值
+  mtimecmp := mergeTime(mtimecmp, MtimecmpLo, MtimecmpHi) // 更新計時器比較門檻
+  mtime    := mergeTime(mtime, MtimeLo, MtimeHi) + tick   // 合併軟體寫入後再加入本拍計時增量
+  io.mtip  := mtime >= mtimecmp                           // 時間到達門檻即提出計時器中斷
 }
 
 object Clint {

@@ -146,7 +146,19 @@ object CPU {
     // The golden model reports the one it meets first as it processes the instruction step by step
     // (bootcamp riscv/DESIGN.md), and co-simulation compares the cause: an earlier stage wins
     // below, and within a stage the order is yours to get right (handout §T1.7).
-    ?
+    // CPU｜串接取指至寫回，彙整各階段錯誤與退休紀錄。
+    stage_cause(0) := Mux(fetch.io.fetch_fault, HaltCause.BadAddress, HaltCause.Running) // 取指失敗時回報位址錯誤
+    stage_cause(1) := Mux(
+      !d.legal,
+      HaltCause.Illegal,
+      Mux(d.ecall, HaltCause.Ecall, Mux(d.ebreak, HaltCause.Ebreak, HaltCause.Running))
+    ) // 解碼先檢查非法指令，再區分系統呼叫和斷點
+    stage_cause(2) := Mux(target_misaligned, HaltCause.Misaligned, HaltCause.Running) // 記錄跳躍目標的對齊錯誤
+    stage_cause(3) := Mux(
+      memory.io.misaligned,
+      HaltCause.Misaligned,
+      Mux(memory.io.fault, HaltCause.BadAddress, HaltCause.Running)
+    ) // 資料存取優先回報錯位，再檢查匯流排錯誤
 
     // the cause of the first stage that has one (the last stage's, `Running` or not, if none before it has)
     PriorityMux(stage_cause.map(_ =/= HaltCause.Running), stage_cause)
@@ -181,7 +193,19 @@ object CPU {
     // meaning that `TrapRetire` (common/Sim.scala) and the bootcamp's `riscv.RetireInfo` give the
     // fields. The golden model compares every field of every record; the stages report most of
     // them already (handout §T1.7).
-    ?
+    // CPU｜串接取指至寫回，彙整各階段錯誤與退休紀錄。
+    when(!halts) { // 停機時不記錄一般指令的副作用
+      r.nextPc           := fetch.io.next_pc           // 記錄下一個取指位址
+      r.rd               := write_back.io.retire_rd    // 記錄目的暫存器編號
+      r.rdValue          := write_back.io.retire_value // 記錄該暫存器的寫回值
+      when(memory.io.access) { // 只有實際存取記憶體才附加事件
+        r.mem.valid      := true.B                     // 標記本筆記憶體紀錄有效
+        r.mem.bits.addr  := alu_result                 // 記錄 ALU 算出的有效位址
+        r.mem.bits.write := d.store                    // 區分寫入與讀取
+        r.mem.bits.bytes := memory.io.access_bytes     // 記錄傳輸的位元組數
+        r.mem.bits.data  := memory.io.access_data      // 記錄這次讀寫的有效資料
+      }
+    }
     r
   }
 }

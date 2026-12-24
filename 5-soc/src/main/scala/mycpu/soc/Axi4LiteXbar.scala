@@ -84,7 +84,11 @@ class Axi4LiteDecoder(regions: Seq[Region], mutant: Option[String] = None) exten
   // no region (`ar_none`, remembered in `r_none`) is taken at once, reaches no slave, and is
   // answered here, a cycle later at the earliest, with data 0 and the response `unmapped_resp`
   // (AMBA AXI4-Lite spec §A3.4.4; bootcamp 2.3 for `Mux1H`; handout §T5.3).
-  ?
+  // Axi4LiteXbar｜仲裁主端並依位址選擇從端，保持交易與回應的對應關係。
+  io.master.ar.ready    := ar_open && (ar_none || Mux1H(ar_hit, io.slaves.map(_.ar.ready)))       // 讀位址可接收時轉送命中端的就緒訊號
+  io.master.r.valid     := r_active && (r_none || Mux1H(r_sel, io.slaves.map(_.r.valid)))         // 讀取進行中才允許回應
+  io.master.r.bits.data := Mux(r_none, 0.U, Mux1H(r_sel, io.slaves.map(_.r.bits.data)))           // 未映射位址回傳零資料
+  io.master.r.bits.resp := Mux(r_none, unmapped_resp, Mux1H(r_sel, io.slaves.map(_.r.bits.resp))) // 未映射時合成錯誤碼，否則轉送從端狀態
 
   // ---- writes: the current write lasts from its first AW or W transfer to its B transfer
   val aw_sent = RegInit(false.B)               // its AW was taken
@@ -118,7 +122,11 @@ class Axi4LiteDecoder(regions: Seq[Region], mutant: Option[String] = None) exten
   // (`b_due`, `w_sel`). A write to an address in no region (`aw_none`, `w_lost`, `w_none`) has
   // its AW and W taken at once, reaches no slave, and is answered here with `unmapped_resp`
   // (AMBA AXI4-Lite spec §A3.3.1 and §A3.4.4; handout §T5.3).
-  ?
+  // Axi4LiteXbar｜仲裁主端並依位址選擇從端，保持交易與回應的對應關係。
+  io.master.aw.ready := aw_open && (aw_none || Mux1H(aw_hit, io.slaves.map(_.aw.ready)))        // 寫位址通道開放時檢查對應從端
+  io.master.w.ready  := w_open && w_known && (w_lost || Mux1H(w_hit, io.slaves.map(_.w.ready))) // 目標確定後才接收資料，無對應目標時消耗資料
+  io.master.b.valid  := b_due && (w_none || Mux1H(w_sel, io.slaves.map(_.b.valid)))             // 寫入需回應時選出目標端的有效訊號
+  io.master.b.bits.resp := Mux(w_none, unmapped_resp, Mux1H(w_sel, io.slaves.map(_.b.bits.resp))) // 無對應目標時回報錯誤
 }
 
 /** Two masters to one slave, with a fixed priority: `io.high` before `io.low` (the crossbar
@@ -164,7 +172,10 @@ class Axi4LiteArbiter extends Module {
   // take it: the slave must then see the same master's request again. `ar_kept` and `ar_owner`
   // are registers for you to keep what that takes (AMBA AXI4-Lite spec §A3.2.1; bootcamp
   // 3.2_interlude (Decoupled); handout §T5.3).
-  ?
+  // Axi4LiteXbar｜仲裁主端並依位址選擇從端，保持交易與回應的對應關係。
+  ar_low  := Mux(ar_kept, ar_owner, !io.high.ar.valid) // 受阻時保持讀取權，否則高優先端先選
+  ar_kept := io.slave.ar.valid && !io.slave.ar.ready   // 記錄從端尚未接受的位址
+  when(io.slave.ar.valid) { ar_owner := ar_low } // 保存這次選中的讀取端
   when(io.slave.ar.fire) {
     r_busy  := true.B
     r_owner := ar_low
@@ -206,7 +217,12 @@ class Axi4LiteArbiter extends Module {
   // happens, and the choice is then open, made from the masters' `AWVALID` as for reads.
   // Otherwise it is the holding write's master. `w_held` and `w_owner` are registers for you to
   // keep that in; `b_due` and `w_free` read them (handout §T5.3).
-  ?
+  // Axi4LiteXbar｜仲裁主端並依位址選擇從端，保持交易與回應的對應關係。
+  w_low     := Mux(w_free, !io.high.aw.valid, w_owner) // 寫通道空閒時仲裁，忙碌時沿用原持有者
+  when(w_free) { // 只能在空閒時更換持有者
+    w_held  := aw_valid                                // 有效寫位址開始保留通道
+    w_owner := w_low                                   // 記住同一交易的資料應來自哪一端
+  }
   io.high.b.valid  := io.slave.b.valid && b_due && !w_owner
   io.low.b.valid   := io.slave.b.valid && b_due && w_owner
   io.high.b.bits   := io.slave.b.bits

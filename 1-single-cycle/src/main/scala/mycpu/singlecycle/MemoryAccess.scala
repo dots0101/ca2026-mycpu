@@ -67,7 +67,13 @@ class MemoryAccess extends Module {
   // addresses: `lane_strobe(i)` says whether lane i of that word is written, and `lane_data(i)`
   // is the byte that goes there. A lane that is not written may carry anything. A load writes no
   // lane, which is what makes its request a read (`riscv.MemReq`; bootcamp 2.8; handout §T1.4).
-  ?
+  // MemoryAccess｜檢查存取對齊、排列位元組，並等待記憶體回應。
+  io.misaligned := (io.load || io.store) && (offset & (bytes - 1.U)(1, 0)).orR // 用存取長度減一當遮罩，找出未對齊的低位元
+  for (i <- 0 until 4) { // 展開四條位元組通道
+    val index = i.U(2.W) - offset // 從目的通道扣掉起始偏移，找出來源位元組
+    lane_strobe(i) := io.store && i.U >= offset && index < bytes // 只開啟寫入範圍內的通道
+    lane_data(i)   := rs2_bytes(index)                           // 把來源資料排到對應位置，未啟用的通道不寫入
+  }
 
   val extend = Module(new riscv.LoadExtend)
   extend.io.funct3 := io.funct3
@@ -86,8 +92,16 @@ class MemoryAccess extends Module {
   // access to make; see the note on stray requests above this class. `access`, `done` and
   // `access_data` are as the header of this class describes them; `access_data` is taken before
   // any sign extension (`TrapRetire` in common/Sim.scala; bootcamp 5.4; handout §T1.4, §T1.5).
-  io.access         := ?
-  io.dmem.req.valid := ?
-  io.done           := ?
-  io.access_data    := ?
+  // MemoryAccess｜檢查存取對齊、排列位元組，並等待記憶體回應。
+  io.access := (io.load || io.store) && !io.misaligned // 不對齊不能送出，避免裝置產生副作用。
+  // MemoryAccess｜檢查存取對齊、排列位元組，並等待記憶體回應。
+  io.dmem.req.valid := io.enable && io.access // enable 只控制能否發出請求。T4 已握手後停止重送，但 access 持續為真，仍須等回覆。
+  // MemoryAccess｜檢查存取對齊、排列位元組，並等待記憶體回應。
+  io.done := !io.access || io.dmem.resp.valid // 不用存取或已有回覆即可結束。
+  // MemoryAccess｜檢查存取對齊、排列位元組，並等待記憶體回應。
+  io.access_data := Mux(io.store, io.store_data, read_bytes) & Mux(
+    size === 0.U,
+    255.U,
+    Mux(size === 1.U, 65535.U, "hffffffff".U)
+  ) // 提交紀錄只保留實際傳輸的低位元組，不做符號擴展。
 }

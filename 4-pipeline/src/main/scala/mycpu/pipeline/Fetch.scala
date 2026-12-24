@@ -84,7 +84,20 @@ class Fetch(resetPc: Long, depth: Int) extends Module {
   // response port, and after a redirect exactly the responses of the requests accepted up to and
   // including that cycle are dropped, whenever they arrive. Responses come in the order of the
   // requests (handout §T4.6; bootcamp 2.6 for `Decoupled`).
-  ?
+  // Fetch｜管理未返回的取指請求，跳轉後丟棄舊路徑的回應。
+  req.valid     := io.active && (outstanding +& queue.io.count) < depth.U // 已發出及佇列中的總數不能超過容量
+  in_flight     := outstanding + req.fire - resp.valid                    // 加上本拍新請求並扣掉返回的回應
+  outstanding   := in_flight                                              // 保存更新後的在途數量
+  keep          := resp.valid && !flush && !dropping.orR                  // 只收下屬於目前取指路徑的回應
+  when(flush) { // 重新導向時捨棄舊路徑
+    pc          := io.redirect.bits                                       // 更新下次請求位址
+    expected_pc := io.redirect.bits                                       // 同步更新預期回應位址
+    dropping    := in_flight                                              // 記下還要丟棄幾筆舊回應
+  }.otherwise { // 正常路徑分別追蹤請求與回應
+    when(req.fire) { pc := pc + 4.U } // 請求被接受才推進 PC
+    when(keep) { expected_pc := expected_pc + 4.U } // 有效回應入列才推進預期位址
+    when(resp.valid && dropping.orR) { dropping := dropping - 1.U } // 每收到一筆舊回應就少丟一筆
+  }
 
   queue.io.enq.valid      := keep
   queue.io.enq.bits.pc    := expected_pc

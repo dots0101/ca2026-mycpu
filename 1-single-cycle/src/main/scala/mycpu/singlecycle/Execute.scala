@@ -66,7 +66,12 @@ class Execute(mutant: Option[String] = None) extends Module {
   // of the branches, and says which instruction raises an instruction-address-misaligned
   // exception and in which case ("Control Transfer Instructions"): `target_misaligned` is that
   // exception. An instruction that raises it passes control nowhere (bootcamp 5.4; handout §T1.3).
-  ?
+  // Execute｜執行運算並決定執行級的結果與控制流。
+  transfers := d.jal || d.jalr || (d.branch && branch_unit.io.taken) // 無條件跳躍或分支成立才會改變控制流
+  val target = Cat(io.alu_result(31, 1), io.alu_result(0) && !d.jalr) // JALR 清除最低位元，其餘目標保留原值
+  io.target_misaligned := transfers && target(1, 0).orR      // 檢查實際要跳的位址是否四位元組對齊
+  io.redirect.bits     := target                             // 把修正後的位址送回取指端
+  io.redirect.valid    := transfers && !io.target_misaligned // 錯位時交由例外處理，禁止一般跳轉
 }
 
 object Execute {

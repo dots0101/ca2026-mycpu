@@ -174,7 +174,17 @@ class Vga(pixelDiv: Int = 2, pixelShift: Int = 0, mutant: Option[String] = None)
   // begins. `vblank_start` is high in the one cycle, a `tick` cycle, whose step takes the scan
   // out of the last pixel of the last visible line (VESA 640x480@60 timing; bootcamp 2.4 for
   // counters and widths; handout §T5.6).
-  ?
+  // Vga｜產生掃描時序，讀取前景畫面並在垂直空白期間換頁。
+  val endLine = h === (HTotal - 1).U // 判斷是否掃到本行末端
+  when(tick) { // 只有像素時脈使能時才移動
+    h := Mux(endLine, 0.U, h + 1.U) // 行末歸零，其餘位置前進一格
+    when(endLine) { v := Mux(v === (VTotal - 1).U, 0.U, v + 1.U) } // 行末換行，幀末回到第一行
+  }
+  h_active     := h < HVisible.U                                                     // 判斷是否落在水平可見區
+  v_active     := v < VVisible.U                                                     // 判斷是否落在垂直可見區
+  hsync        := !(h >= (HVisible + HFront).U && h < (HVisible + HFront + HSync).U) // 水平同步脈衝期間拉低
+  vsync        := !(v >= (VVisible + VFront).U && v < (VVisible + VFront + VSync).U) // 垂直同步脈衝期間拉低
+  vblank_start := tick && endLine && v === (VVisible - 1).U                          // 最後一條可見行結束時發出單拍通知
 
   // The picture's pipeline stage. The framebuffer memory is read once per pixel, in the cycle
   // with `tick`, for the pixel at (`h`, `v`), and the word read is registered in `pixel_word`
@@ -192,7 +202,18 @@ class Vga(pixelDiv: Int = 2, pixelShift: Int = 0, mutant: Option[String] = None)
   // pixel's 4 bits. `io.video.hsync`, `vsync`, `active`, `x` and `y` describe the same pixel as
   // `pixel_index`: every output has the picture's pipeline depth, in every line, the first and
   // the last column included (bootcamp 2.4 for registers with an enable; handout §T5.7).
-  ?
+  // Vga｜產生掃描時序，讀取前景畫面並在垂直空白期間換頁。
+  when(tick) { // 按像素節拍讀取顯示記憶體
+    val index = (v >> 2) * WordsPerLine.U + (h >> 5) // 垂直每四行共用資料，水平每 32 點換一個字
+    pixel_word := framebuffer(buffer_addr(front, index)) // 從目前前景緩衝區讀取像素群
+    pixel_lane := h(4, 2)                                // 選出字內八個色碼之一
+  }
+  pixel_index     := (pixel_word >> (pixel_lane << 2))(3, 0)        // 移位後取低四位作為色盤索引
+  io.video.x      := RegEnable(h, 0.U, tick)                        // 將水平座標延遲到資料到達
+  io.video.y      := RegEnable(v, 0.U, tick)                        // 同步延遲垂直座標
+  io.video.active := RegEnable(h_active && v_active, false.B, tick) // 延遲可見區旗標以對齊像素
+  io.video.hsync  := RegEnable(hsync, true.B, tick)                 // 同步延遲水平同步訊號
+  io.video.vsync  := RegEnable(vsync, true.B, tick)                 // 同步延遲垂直同步訊號
 
   // The negative-test knob: the picture alone goes through `pixelShift` more registers.
   val shown_index = (0 until pixelShift).foldLeft(pixel_index)((index, _) => RegEnable(index, 0.U, tick))
@@ -242,5 +263,11 @@ class Vga(pixelDiv: Int = 2, pixelShift: Int = 0, mutant: Option[String] = None)
   // takes effect in the cycle with `vblank_start` and at no other time: the other buffer becomes
   // the front buffer, `swap_count` counts it, and the request is forgotten. A request written in
   // that same cycle is not lost: it is still pending afterwards (handout §T5.8).
-  ?
+  // Vga｜產生掃描時序，讀取前景畫面並在垂直空白期間換頁。
+  when(vblank_start && swap_pending) { // 等到垂直空白開始才交換畫面
+    front        := !front           // 切換前後緩衝區以避免撕裂
+    swap_count   := swap_count + 1.U // 統計已完成的交換
+    swap_pending := false.B          // 清除這次已處理的請求
+  }
+  when(ctrl_write && req.bits.wdata(CtrlSwap)) { swap_pending := true.B } // 同拍新請求保留給下次垂直空白
 }

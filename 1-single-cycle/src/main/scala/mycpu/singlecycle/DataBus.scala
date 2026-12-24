@@ -42,8 +42,9 @@ class DataBus(regions: Seq[(Long, Long)]) extends Module {
     device.req.bits  := io.core.req.bits
   }
   when(select.reduce(_ || _)) {
-    io.core.req.ready  := Mux1H(select, io.devices.map(_.req.ready))
-    io.core.resp.valid := io.core.req.valid
+    io.core.req.ready := Mux1H(select, io.devices.map(_.req.ready))
+    // DataBus｜把處理器的請求送到命中的裝置，再傳回該裝置的回應。
+    io.core.resp.valid := Mux1H(select, io.devices.map(_.resp.valid)) // 送出請求不等於對方答覆。多工選到的裝置才決定回應時機。
     io.core.resp.bits  := Mux1H(select, io.devices.map(_.resp.bits))
   }.otherwise {
     io.core.req.ready       := true.B

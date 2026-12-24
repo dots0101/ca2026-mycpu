@@ -110,7 +110,13 @@ class Axi4LiteMaster(holdsRequest: Boolean = false, mutant: Option[String] = Non
   // same cycle. The slave may take AW before W, W before AW, or both together. All `VALID`s are
   // low while `live` is low (AMBA AXI4-Lite spec §A3.2.1 and §A3.3.1; bootcamp 3.2_interlude
   // (Decoupled); handout §T5.1).
-  ?
+  // Axi4LiteMaster｜將核心請求轉成 AXI 交易，讓各通道獨立完成握手。
+  io.axi.ar.valid := live && (start_read || ar_wait)     // 新讀取或尚未握手時維持讀位址有效
+  io.axi.aw.valid := live && (start_write || aw_wait)    // 寫位址獨立等待對方接受
+  io.axi.w.valid  := live && (start_write || w_wait)     // 寫資料獨立等待對方接受
+  ar_wait         := io.axi.ar.valid && !io.axi.ar.ready // 記住未完成的讀位址握手
+  aw_wait         := io.axi.aw.valid && !io.axi.aw.ready // 記住未完成的寫位址握手
+  w_wait          := io.axi.w.valid && !io.axi.w.ready   // 記住未完成的寫資料握手
   if (mutant.contains("drop-awvalid")) when(!start_write)(io.axi.aw.valid := false.B)
 
   io.axi.r.ready := true.B
@@ -121,10 +127,12 @@ class Axi4LiteMaster(holdsRequest: Boolean = false, mutant: Option[String] = Non
   // channel is valid (`answered`). `error` tells the core that the access failed, for every
   // response code that means failure, on the channel that belongs to the transaction (AMBA
   // AXI4-Lite spec §A3.4.4, "Read and write response structure"; handout §T5.1).
-  val resp = ?
+  // Axi4LiteMaster｜將核心請求轉成 AXI 交易，讓各通道獨立完成握手。
+  val resp = Mux(is_write, io.axi.b.bits.resp, io.axi.r.bits.resp) // 舊交易的種類決定回應通道，同拍的新請求不影響它。
   io.core.resp.valid      := answered
   io.core.resp.bits.rdata := io.axi.r.bits.data
-  io.core.resp.bits.error := ?
+  // Axi4LiteMaster｜從交易所屬的回應通道判斷錯誤。
+  io.core.resp.bits.error := (resp === 2.U) || (resp === 3.U) // SLVERR 與 DECERR 都代表存取失敗。
 }
 
 /** The names that [[Axi4LiteMaster]] knows. */

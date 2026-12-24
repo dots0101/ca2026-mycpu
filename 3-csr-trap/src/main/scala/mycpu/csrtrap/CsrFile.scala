@@ -260,7 +260,12 @@ class CsrFile(mtvecReset: Long = 0x80000000L) extends Module {
   // value `rdata` and from `operand` (the source register, or the zero-extended immediate), for
   // each of the three operations of `CsrOp` (Unprivileged spec, "Zicsr" extension, the
   // descriptions of CSRRW, CSRRS and CSRRC; bootcamp 2.3 for `MuxLookup` and bitwise operators).
-  val wdata = ?
+  // CsrFile｜保存機器模式控制狀態，處理陷阱、中斷、返回與效能計數。
+  val wdata = Mux(
+    cmd.op === CsrOp.Rs,
+    rdata | operand,
+    Mux(cmd.op === CsrOp.Rc, rdata & ~operand, operand)
+  ) // RW 覆寫、RS 設位、RC 清位，rd 仍讀到舊值。
   io.csr.wdata := wdata
 
   val trap_taken = io.trap.exception || io.trap.interrupt
@@ -272,7 +277,10 @@ class CsrFile(mtvecReset: Long = 0x80000000L) extends Module {
   // at `addr`; which addresses are read-only is a property of the address (Privileged spec §2.1,
   // "CSR Address Mapping Conventions"). A CSR whose fields are hardwired or WARL is not
   // read-only in this sense: writing it is legal (handout §T3.1).
-  ?
+  // CsrFile｜保存機器模式控制狀態，處理陷阱、中斷、返回與效能計數。
+  writes         := cmd.op === CsrOp.Rw || cmd.rs1.orR                                // 直接寫入必定寫，設位與清位則檢查來源欄位
+  io.csr.illegal := io.csr.cmd.valid && (!exists || (writes && addr(11, 10) === 3.U)) // 拒絕不存在的 CSR 及對唯讀 CSR 的寫入
+  io.csr.write   := io.csr.cmd.valid && writes && !io.csr.illegal && !trap_taken      // 只允許合法且未被陷阱中斷的寫入
 
   /** Whether the instruction writes the CSR at `a` in this cycle. */
   def writes_to(a: Int): Bool = io.csr.write && addr === a.U
@@ -326,7 +334,16 @@ class CsrFile(mtvecReset: Long = 0x80000000L) extends Module {
   // `writes_to(address)` says that the instruction writes that CSR in this cycle, with `wdata`;
   // a high half is 0x80 above its low half; `event_pulses(id)` is the pulse of event `id`
   // (Privileged spec §3.1.10 and §3.1.12; handout §T3.4; bootcamp 2.4 for `Cat`).
-  ?
+  // CsrFile｜保存機器模式控制狀態，處理陷阱、中斷、返回與效能計數。
+  for ((reg, a, n) <- counters) { // 為每個計數器產生相同的更新結構
+    val pulse =
+      if (n == 0) true.B
+      else if (n == 2) instruction_retired
+      else event_pulses(hpm_events(n - firstHpm)) // 區分週期、退休指令與自訂效能事件
+    when(writes_to(a)) { reg := Cat(reg(63, 32), wdata) } // 寫低半部時保留高半部
+      .elsewhen(writes_to(a + 128)) { reg := Cat(wdata, reg(31, 0)) } // 寫高半部時保留低半部
+      .elsewhen(!mcountinhibit(n) && pulse) { reg := reg + 1.U } // 沒有軟體寫入且允許計數時才累加
+  }
 
   // ---- interrupts (T3-03)
   val irq_cause = Wire(UInt(4.W))
@@ -336,7 +353,14 @@ class CsrFile(mtvecReset: Long = 0x80000000L) extends Module {
   // is the one the specification ranks highest; when none can, the cause is not looked at
   // (Privileged spec §3.1.9, "Machine Interrupt Registers", for the condition and the priority
   // order; §3.1.6.1 for the global enable; §3.3.3 for what ends a WFI; handout §T3.3).
-  ?
+  // CsrFile｜保存機器模式控制狀態，處理陷阱、中斷、返回與效能計數。
+  val externalPending = mip(Mei) && mie(Mei) // 外部中斷已啟用且待處理
+  val softwarePending = mip(Msi) && mie(Msi) // 軟體中斷已啟用且待處理
+  val timerPending    = mip(Mti) && mie(Mti) // 計時器中斷已啟用且待處理
+  val pending         = externalPending || softwarePending || timerPending
+  io.irq.wake  := pending                                                         // 局部使能即可喚醒等待中的核心
+  io.irq.valid := pending && mstatus_mie                                          // 真正進入中斷還需要全域使能
+  irq_cause    := Mux(externalPending, Mei.U, Mux(softwarePending, Msi.U, Mti.U)) // 依外部、軟體、計時器的順序仲裁
   io.irq.cause := irq_cause
 
   // ---- trap return and trap entry (T3-02)
@@ -347,7 +371,11 @@ class CsrFile(mtvecReset: Long = 0x80000000L) extends Module {
   // saved and leaves the saved copy in the state the specification gives it. `MPP` is hardwired
   // in an M-mode-only hart and needs nothing (Privileged spec §3.1.6.1, "Privilege and Global
   // Interrupt-Enable Stack in mstatus register", and §3.3.2, "Trap-Return Instructions").
-  ?
+  // CsrFile｜保存機器模式控制狀態，處理陷阱、中斷、返回與效能計數。
+  when(mret_taken) { // 執行機器模式返回指令
+    mstatus_mie  := mstatus_mpie // 從先前保存的狀態恢復全域中斷使能
+    mstatus_mpie := true.B       // 依規格把先前中斷使能設為一
+  }
 
   // [CA26: Exercise 3.4] Where a trap goes
   // Contract: `io.trap.handler_pc` is the address of the handler by `mtvec` (`mtvec_base` is
@@ -355,7 +383,12 @@ class CsrFile(mtvecReset: Long = 0x80000000L) extends Module {
   // is high and for an exception otherwise, modulo 2^32. `io.trap.interrupt` comes late in the
   // cycle, so no arithmetic may wait for it (`HandlerPathSpec` checks it; Privileged spec §3.1.7,
   // "Machine Trap-Vector Base-Address Register"; handout §T3.2; bootcamp 2.4 for `Cat`).
-  io.trap.handler_pc := ?
+  // CsrFile｜保存機器模式控制狀態，處理陷阱、中斷、返回與效能計數。
+  io.trap.handler_pc := Mux(
+    io.trap.interrupt && mtvec_mode === 1.U,
+    Cat(mtvec_base + irq_cause, 0.U(2.W)),
+    Cat(mtvec_base, 0.U(2.W))
+  ) // 先平行算好向量入口，最後才用中斷訊號選路。同步例外一律走基址。
 
   // a core's pc is always word-aligned (IALIGN is 32), it takes only an interrupt that is
   // requested, and it raises only the exceptions of T3-02
@@ -374,7 +407,15 @@ class CsrFile(mtvecReset: Long = 0x80000000L) extends Module {
   // high, and what `mtval` gets). Nothing else writes these registers in such a cycle: a CSR
   // write and an `mret` are canceled above (Privileged spec §3.1.6.1 for `mstatus`, §3.1.14
   // `mepc`, §3.1.15 `mcause` and its Interrupt bit, §3.1.16 `mtval`; handout §T3.2).
-  ?
+  // CsrFile｜保存機器模式控制狀態，處理陷阱、中斷、返回與效能計數。
+  when(trap_taken) { // 接受陷阱時保存機器狀態
+    mepc             := io.trap.epc                                      // 保存返回時使用的程式位址
+    mcause_interrupt := io.trap.interrupt                                // 記錄是非同步中斷還是同步例外
+    mcause_code      := Mux(io.trap.interrupt, irq_cause, io.trap.cause) // 依事件來源選擇原因碼
+    mtval            := Mux(io.trap.interrupt, 0.U, io.trap.tval)        // 中斷寫零，例外保存相關資訊
+    mstatus_mpie     := mstatus_mie                                      // 備份進入陷阱前的中斷使能
+    mstatus_mie      := false.B                                          // 暫停全域中斷以免立即重入
+  }
 }
 
 object CsrFile {

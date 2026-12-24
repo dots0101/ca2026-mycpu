@@ -60,7 +60,11 @@ object Stage {
     // what a stall and a cancellation that meet require (work it out in handout §T4.1; `StageSpec`
     // checks it). A flush bubble is counted as a flush (its `bubble` is `flushEvent`). `bits` of
     // a bubble mean nothing (bootcamp 5.6, `Stage`).
-    ?
+    // Stage｜在時脈邊緣更新管線暫存器，清空優先於載入新資料。
+    when(flush) { // 清空優先於一般寫入
+      r        := empty      // 清除管線暫存內容
+      r.bubble := flushEvent // 記下插入空泡的原因
+    }.elsewhen(enable) { r := next } // 未清空且允許前進才載入下一筆
     r
   }
 }

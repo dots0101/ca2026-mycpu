@@ -35,8 +35,14 @@ class WriteBack extends Module {
   // exactly in a cycle in which the architectural state of some register changes because of
   // this instruction, and the retire record below reports that change (bootcamp 5.4; handout
   // §T1.2 and §T1.7).
-  val value = ?
-  val changes = ?
+  // WriteBack｜選出要寫回的資料，只有提交時才能更改非零暫存器。
+  val value = Mux(
+    io.rd_source === RdSource.Load,
+    io.load_value,
+    Mux(io.rd_source === RdSource.Link, io.pc_plus4, io.alu_result)
+  ) // 載入、連結、一般運算各有不同來源。
+  // WriteBack｜選出要寫回的資料，只有提交時才能更改非零暫存器。
+  val changes = io.commit && io.rd_write && io.rd.orR // 只有正常提交而且目標非 x0 才改變架構狀態。
 
   io.reg_wen      := changes
   io.reg_wdata    := value

@@ -170,7 +170,18 @@ object Decode {
     // the instruction is (`load`, `store`, `branch`, `jal`, `jalr`, `ecall`, `ebreak`), whether
     // it writes `rd`, and from where (`writes`). A kind that only moves the pc on sets nothing
     // (bootcamp 5.1 for the instruction formats, 5.3 for `Kind`; handout §T2.1).
-    val rows: Seq[(Kind.Type, ControlRow)] = ?
+    // Decode｜把基本指令與乘除法指令轉成控制訊號。
+    val rows: Seq[(Kind.Type, ControlRow)] = Seq( // 建立指令類型到控制訊號的對照表
+      Kind.Alu    -> writes(ResultSource.Alu),                    // 算術指令寫回 ALU 結果
+      Kind.Load   -> writes(ResultSource.Load).copy(load = true), // 載入指令從記憶體取值並寫回
+      Kind.Store  -> alu.copy(store = true),
+      Kind.Branch -> alu.copy(branch = true),                     // 儲存與分支分別啟用對應控制訊號
+      Kind.Jal    -> writes(ResultSource.Link).copy(jal = true),  // 直接跳躍時寫回返回位址
+      Kind.Jalr   -> writes(ResultSource.Link).copy(jalr = true), // 間接跳躍也需保存返回位址
+      Kind.Fence  -> alu,
+      Kind.Ecall  -> alu.copy(ecall = true),
+      Kind.Ebreak -> alu.copy(ebreak = true)
+    ) // 屏障不寫回，系統呼叫與斷點分別標記
     // collectFirst would hide a second row of a kind behind the first one
     require(rows.map(_._1.litValue).distinct.size == rows.size, "a kind has two control rows")
     rows
@@ -203,14 +214,22 @@ object Decode {
   // any registers. A word that differs in a fixed bit of the encoding must not match, or an
   // illegal word becomes legal (Unprivileged spec, "M" extension and the instruction listings;
   // bootcamp 5.3 for `BitPat`; handout §T2.1).
-  private def mPattern(funct3: Int): BitPat = ?
+  // Decode｜把基本指令與乘除法指令轉成控制訊號。
+  private def mPattern(funct3: Int): BitPat =
+    BitPat("b0000001") ## any(10) ## BitPat(funct3.U(3.W)) ## any(5) ## BitPat(
+      "b0110011"
+    ) // 固定 funct7、funct3 與 opcode，三個暫存器號碼都是自由位。
 
   // [CA26: Exercise 2.1] The rows of the decode table, and the result of the execute stage
   // Contract: the rows of a multiplication and of a division. Both write `rd`; the operands
   // are the two registers, which reach the multiplier and the divider directly, not through
   // the ALU (bootcamp 5.3 for don't-care fields; handout §T2.1).
-  private def mulRow(op: MulOp.Type): ControlRow = ?
-  private def divRow(op: DivOp.Type): ControlRow = ?
+  // Decode｜把基本指令與乘除法指令轉成控制訊號。
+  private def mulRow(op: MulOp.Type): ControlRow =
+    ControlRow(rdWrite = true, rdSource = Some(ResultSource.Mul), mulOp = Some(op)) // 乘法由專用單元直接讀來源。
+  // Decode｜把基本指令與乘除法指令轉成控制訊號。
+  private def divRow(op: DivOp.Type): ControlRow =
+    ControlRow(rdWrite = true, rdSource = Some(ResultSource.Div), divOp = Some(op)) // 除法類型也決定是否等待回覆。
 
   /** The eight M instructions. */
   def m: Seq[DecodeEntry] = mNames.zipWithIndex.map { case (name, funct3) =>

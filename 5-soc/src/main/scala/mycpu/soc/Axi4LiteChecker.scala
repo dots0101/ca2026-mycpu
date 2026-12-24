@@ -84,7 +84,8 @@ class Axi4LiteChecker(maxOutstanding: Int = 1) extends Module {
   val b_fire         = io.axi.b.fire
   val reads_next     = reads + io.axi.ar.fire - r_counted
   val addresses_next = addresses + io.axi.aw.fire - (b_fire && addresses =/= 0.U)
-  val datas_next = datas + io.axi.w.fire - (io.axi.b.valid && datas =/= 0.U)
+  // Axi4LiteChecker｜依握手事件追蹤待完成的交易，檢查通道是否符合協定。
+  val datas_next = datas + io.axi.w.fire - io.axi.b.fire // VALID 連續三拍而 READY 只有最後一拍時只完成一筆交易，所以僅在 fire 扣帳。
   reads     := reads_next
   addresses := addresses_next
   datas     := datas_next
