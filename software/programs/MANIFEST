@@ -44,10 +44,3 @@ quiz-arith user     T1
 quiz-sine  user     T1
 quiz-nn    user     T1
 quiz-enc   user     T1
-irqdiv privileged T3
-countdiv privileged T3
-countlate privileged T3
-basepair user T4
-readinst privileged T4
-portloop privileged T5
-ramloop privileged T5
